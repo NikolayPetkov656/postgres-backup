@@ -1,0 +1,6 @@
+Host storagebox
+  HostName u000000.your-storagebox.de
+  User u000000
+  Port 23
+  IdentityFile ~/.ssh/id_ed25519
+  StrictHostKeyChecking yes

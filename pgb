@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Postgres backup: dump, encrypt, ship, prune, prove.
+set -euo pipefail
+
+: "${PGHOST:?}" "${PGUSER:?}" "${DATABASES:?}" "${RESTIC_REPOSITORY:?}" "${RESTIC_PASSWORD:?}"
+NAME=${BACKUP_NAME:-postgres}
+
+log()  { echo "$(date -u +%FT%TZ) $*" >&2; }
+die()  { log "ERROR: $*"; exit 1; }
+ping() { [ -z "${PING_URL:-}" ] || curl -fsS -m 10 --retry 3 -o /dev/null "$PING_URL$1" || log "ping failed"; }
+
+# Mounted keys may have the wrong owner or mode; ssh is strict about both.
+if [ -d /ssh ]; then
+  mkdir -p /root/.ssh
+  cp /ssh/* /root/.ssh/ 2>/dev/null || true
+  chmod 700 /root/.ssh
+  find /root/.ssh -type f -exec chmod 600 {} +
+fi
+
+store() { # filename, command...
+  local file=$1; shift
+  restic backup --quiet --host "$NAME" --stdin-filename "$file" --stdin-from-command -- "$@"
+  log "stored $file"
+}
+
+fetch() { # filename, snapshot
+  restic dump --quiet --host "$NAME" --path "/$1" "${2:-latest}" "$1"
+}
+
+backup() {
+  local rc=0 err
+  # restic retries bad storage settings for minutes, silently. Fail fast instead.
+  err=$(timeout "${CONNECT_TIMEOUT:-60}" restic cat config 2>&1 >/dev/null) || rc=$?
+  case $rc in
+    0)  ;;
+    10) log "creating repository"; restic init --quiet ;;
+    *)  die "cannot open repository (exit $rc): $err" ;;
+  esac
+  restic unlock --quiet   # clears stale locks only
+
+  store globals.sql pg_dumpall --globals-only
+  for db in $DATABASES; do
+    # Uncompressed on purpose: restic deduplicates, then compresses.
+    store "$db.dump" pg_dump -Fc -Z0 "$db"
+  done
+
+  restic forget --quiet --host "$NAME" --prune \
+    --keep-daily "${KEEP_DAILY:-7}" --keep-weekly "${KEEP_WEEKLY:-4}" --keep-monthly "${KEEP_MONTHLY:-6}"
+  restic check --quiet --read-data-subset="${CHECK_SUBSET:-5%}"
+  log "backup ok"
+}
+
+# Restore the newest backup into a throwaway server inside this container.
+verify() {
+  local dir; dir=$(mktemp -d)
+  chown postgres "$dir"
+  # shellcheck disable=SC2064
+  trap "su-exec postgres pg_ctl -D '$dir/data' -m immediate stop >/dev/null 2>&1 || true; rm -rf '$dir'" EXIT
+  su-exec postgres initdb -D "$dir/data" -U postgres -A trust -E UTF8 >/dev/null
+  su-exec postgres pg_ctl -D "$dir/data" -w -l "$dir/log" \
+    -o "-c listen_addresses='' -c unix_socket_directories='$dir' -c fsync=off" start >/dev/null
+
+  local local_pg=(env -u PGPASSWORD PGHOST="$dir" PGPORT=5432 PGUSER=postgres)
+  for db in $DATABASES; do
+    "${local_pg[@]}" createdb -T template0 "$db"
+    fetch "$db.dump" | "${local_pg[@]}" pg_restore -d "$db" --no-owner --no-acl --exit-on-error
+    local tables
+    tables=$("${local_pg[@]}" psql -d "$db" -Atc \
+      "select count(*) from pg_tables where schemaname not in ('pg_catalog','information_schema')")
+    [ "$tables" -gt 0 ] || die "$db restored empty"
+    log "verified $db: $tables tables"
+  done
+}
+
+restore() { # database, new name, snapshot
+  local db=${1:?usage: restore DB NEW_NAME [SNAPSHOT]} new=${2:?usage: restore DB NEW_NAME [SNAPSHOT]}
+  createdb -T template0 "$new"   # fails if it exists: never overwrites
+  fetch "$db.dump" "${3:-latest}" | pg_restore -d "$new" --exit-on-error
+  log "restored $db as $new"
+}
+
+run() {
+  backup
+  case "${VERIFY_DAYS:-7}" in *"$(date -u +%u)"*) "$0" verify ;; esac
+}
+
+schedule() {
+  local at=${BACKUP_AT:-02:00} now next
+  trap 'exit 0' TERM INT
+  date -u -d "$at" +%s >/dev/null || die "BACKUP_AT must be HH:MM"
+  while true; do
+    now=$(date -u +%s); next=$(date -u -d "$at" +%s)
+    [ "$next" -gt "$now" ] || next=$((next + 86400))
+    log "next run in $((next - now))s"
+    sleep $((next - now)) & wait $!
+    # Separate process, so one failure is reported and the loop survives.
+    if "$0" run; then ping ""; else log "RUN FAILED"; ping /fail; fi
+  done
+}
+
+case "${1:-}" in
+  backup|verify|run|schedule) "$1" ;;
+  restore) shift; restore "$@" ;;
+  globals) fetch globals.sql "${2:-latest}" ;;
+  list)    restic snapshots --host "$NAME" ;;
+  *)       echo "usage: pgb backup|verify|run|schedule|list|globals|restore DB NEW_NAME [SNAPSHOT]" >&2; exit 2 ;;
+esac

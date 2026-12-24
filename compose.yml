@@ -1,0 +1,20 @@
+services:
+  backup:
+    build:
+      context: .
+      args:
+        PG_MAJOR: ${PG_MAJOR:-17}
+    env_file: .env
+    volumes:
+      - ./ssh:/ssh:ro
+      - cache:/root/.cache/restic
+    networks: [db]
+    restart: unless-stopped
+
+volumes:
+  cache:
+
+networks:
+  db:
+    name: ${DB_NETWORK:?set DB_NETWORK in .env}
+    external: true
